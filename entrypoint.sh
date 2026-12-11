@@ -1,6 +1,15 @@
 #!/bin/bash
 
 set -e
+# Write ini files in place: crudini's default (temp file + rename) fails when the file is a bind mount
+# inside a read-only folder, e.g. a writable copy of a mod's server ini over a read-only mod folder.
+crudini() {
+    case "$1" in
+        --set|--del) local op="$1"; shift; command crudini "$op" --inplace "$@" ;;
+        *) command crudini "$@" ;;
+    esac
+}
+
 
 GAMEFILES_DIR="/rvs/gamefiles"
 SETUP_DIR="/rvs/setup"
@@ -188,7 +197,12 @@ if [[ "${BYO_GAMEFILES,,}" != "true" || "${INSTALL_OPENRVS,,}" == "true" ]]; the
 
     echo "Patching OpenRVS configuration"
     # Add OpenRVS configuration to Ravenshield.mod
-    MOD_FILE="$GAMEFILES_DIR/mods/RavenShield.mod"
+    # Patch the .mod file of the mod the server runs (MOD, e.g. AthenaSword or IronWrath; default RavenShield)
+    MOD_FILE="$GAMEFILES_DIR/mods/${MOD:-RavenShield}.mod"
+    if [ ! -f "$MOD_FILE" ]; then
+        echo "ERROR: $MOD_FILE not found. Put the mod's .mod file and content folder in $GAMEFILES_DIR/mods/ (MOD=${MOD:-RavenShield})."
+        exit 1
+    fi
     sed -i '/ServerActors=IpDrv.UdpBeacon/d' "$MOD_FILE"
     grep -q "ServerActors=OpenRVS.OpenServer" "$MOD_FILE" || echo "ServerActors=OpenRVS.OpenServer" >> "$MOD_FILE"
     grep -q "ServerActors=OpenRVS.OpenBeacon" "$MOD_FILE" || echo "ServerActors=OpenRVS.OpenBeacon" >> "$MOD_FILE"
@@ -201,26 +215,42 @@ fi
 # Function to validate game type
 validate_gametype() {
     local gt=$1
-    case "$gt" in
-        "R6Game.R6TeamBomb"|"R6Game.R6HostageRescueAdvGame"|"R6Game.R6TeamDeathMatchGame"|"R6Game.R6EscortPilotGame"|"R6Game.R6DeathMatch"|"R6Game.R6TerroristHuntCoopGame")
-            return 0
-            ;;
-        *)
-            echo "WARNING: Invalid game type '$gt'. Valid types are:"
-            echo "- R6Game.R6TeamBomb"
-            echo "- R6Game.R6HostageRescueAdvGame"
-            echo "- R6Game.R6TeamDeathMatchGame"
-            echo "- R6Game.R6EscortPilotGame"
-            echo "- R6Game.R6DeathMatch"
-            echo "- R6Game.R6TerroristHuntCoopGame"
-            return 1
-            ;;
-    esac
+    # Base game types (R6Game.*) plus expansion game types (ASGame.* Athena Sword, IWGame.* Iron Wrath, any mod package).
+    if [[ "$gt" =~ ^[A-Za-z0-9_]+\.R6[A-Za-z0-9_]+$ ]]; then
+        return 0
+    fi
+    echo "WARNING: Invalid game type '$gt'. Expected Package.Class, e.g.:"
+    echo "- R6Game.R6TeamBomb, R6Game.R6HostageRescueAdvGame, R6Game.R6TeamDeathMatchGame"
+    echo "- R6Game.R6EscortPilotGame, R6Game.R6DeathMatch, R6Game.R6TerroristHuntCoopGame"
+    echo "- ASGame.R6CaptureTheEnemyAdvGame, ASGame.R6KamikazeGame (Athena Sword)"
+    return 1
 }
+
+# Server settings file the game actually reads: system/$SERVER_CFG, or with a mod (MOD=AthenaSword...) the mod's own
+# server ini (m_szIniFilesDir/m_szServerIni in mods/$MOD.mod, e.g. Mods/AthenaSword/System/ServerAthenaSword.ini).
+SERVER_INI_FILE="$GAMEFILES_DIR/system/$SERVER_CFG"
+if [ -n "$MOD" ]; then
+    MOD_DEF="$GAMEFILES_DIR/mods/$MOD.mod"
+    MOD_INI_DIR=$(grep -i -m1 "^m_szIniFilesDir=" "$MOD_DEF" 2>/dev/null | cut -d= -f2- | tr -d '\r' | tr '\\' '/')
+    MOD_SRV_INI=$(grep -i -m1 "^m_szServerIni=" "$MOD_DEF" 2>/dev/null | cut -d= -f2- | tr -d '\r')
+    if [ -n "$MOD_INI_DIR" ] && [ -n "$MOD_SRV_INI" ]; then
+        found=$(find "$GAMEFILES_DIR" -ipath "$GAMEFILES_DIR/$MOD_INI_DIR/$MOD_SRV_INI.ini" 2>/dev/null | head -1)
+        if [ -n "$found" ]; then
+            SERVER_INI_FILE="$found"
+        else
+            echo "WARNING: $MOD server ini $MOD_INI_DIR/$MOD_SRV_INI.ini not found, using $SERVER_INI_FILE"
+        fi
+    fi
+    echo "Server settings file: $SERVER_INI_FILE"
+    if [ ! -w "$SERVER_INI_FILE" ]; then
+        echo "ERROR: $SERVER_INI_FILE is not writable (mount a writable copy of it if the mod folder is read-only)."
+        exit 1
+    fi
+fi
 
 # If INTERNET_SERVER is not set, read it from the server config INI
 if [ -z "$INTERNET_SERVER" ]; then
-    INTERNET_SERVER=$(crudini --get "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "InternetServer" 2>/dev/null || echo "")
+    INTERNET_SERVER=$(crudini --get "$SERVER_INI_FILE" "Engine.R6ServerInfo" "InternetServer" 2>/dev/null || echo "")
 fi
 
 # Set base ports, these are calculated due to OpenRVS requirements
@@ -244,24 +274,24 @@ if [ ! -z "$GAME_PRESET" ]; then
         "ADVERSARIAL")
             echo "Setting up server for adversarial mode"
             # Set adversarial preset values
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "MaxPlayers" "16"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "NbTerro" "0"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundTime" "240"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BetweenRoundTime" "45"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BombTime" "45"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFirstPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamThirdPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFreeThirdP" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamGhost" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFadeToBlack" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamTeamOnly" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "FriendlyFire" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "Autobalance" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "TeamKillerPenalty" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AllowRadar" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundsPerMatch" "10"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ForceFPersonWeapon" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield ADVER"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "MaxPlayers" "16"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "NbTerro" "0"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundTime" "240"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BetweenRoundTime" "45"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BombTime" "45"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFirstPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamThirdPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFreeThirdP" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamGhost" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFadeToBlack" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamTeamOnly" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "FriendlyFire" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "Autobalance" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "TeamKillerPenalty" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AllowRadar" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundsPerMatch" "10"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ForceFPersonWeapon" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield ADVER"
 
             declare -A maps=([0]="Airport" [1]="Alpines" [2]="Bank" [3]="Garage" [4]="Import_Export" 
                            [5]="Island_Dawn" [6]="MeatPacking" [7]="Mountain_High" [8]="Oil_Refinery"
@@ -280,34 +310,34 @@ if [ ! -z "$GAME_PRESET" ]; then
 
             for i in {0..31}; do
                 if [ ! -z "${maps[$i]}" ]; then
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "GameType[$i]" "${gametypes[$i]}"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "GameType[$i]" "${gametypes[$i]}"
                 fi
             done
             ;;
         "COOP")
             echo "Setting up server for cooperative mode"
             # Set cooperative preset values
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "MaxPlayers" "8"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "NbTerro" "20"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundTime" "600"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BetweenRoundTime" "30"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BombTime" "300"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFirstPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamThirdPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFreeThirdP" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamGhost" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFadeToBlack" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamTeamOnly" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "FriendlyFire" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "Autobalance" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "TeamKillerPenalty" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AllowRadar" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundsPerMatch" "1"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ForceFPersonWeapon" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AIBkp" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "DiffLevel" "2"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield COOP"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "MaxPlayers" "8"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "NbTerro" "20"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundTime" "600"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BetweenRoundTime" "30"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BombTime" "300"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFirstPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamThirdPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFreeThirdP" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamGhost" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFadeToBlack" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamTeamOnly" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "FriendlyFire" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "Autobalance" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "TeamKillerPenalty" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AllowRadar" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundsPerMatch" "1"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ForceFPersonWeapon" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AIBkp" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "DiffLevel" "2"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield COOP"
 
             declare -A maps=([0]="Airport" [1]="Alpines" [2]="Bank" [3]="Garage" [4]="Import_Export" 
                            [5]="Island_Dawn" [6]="MeatPacking" [7]="Mountain_High" [8]="Oil_Refinery"
@@ -326,8 +356,8 @@ if [ ! -z "$GAME_PRESET" ]; then
 
             for i in {0..31}; do
                 if [ ! -z "${maps[$i]}" ]; then
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "GameType[$i]" "${gametypes[$i]}" 
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "GameType[$i]" "${gametypes[$i]}" 
                 fi                               
             done
             ;;
@@ -336,49 +366,49 @@ if [ ! -z "$GAME_PRESET" ]; then
             case "$GAME_PRESET" in
                 "DEATHMATCH")
                     echo "Setting up server for deathmatch mode"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield DM"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield DM"
                     gametype="R6Game.R6DeathMatch"
                     ;;
                 "TEAMDEATHMATCH")
                     echo "Setting up server for team deathmatch mode"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield TDM"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield TDM"
                     gametype="R6Game.R6TeamDeathMatchGame"
                     ;;
                 "BOMB")
                     echo "Setting up server for bomb mode"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield BOMB"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield BOMB"
                     gametype="R6Game.R6TeamBomb"
                     ;;
                 "HOSTAGERESCUE")
                     echo "Setting up server for hostage rescue mode"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield HR"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield HR"
                     gametype="R6Game.R6HostageRescueAdvGame"
                     ;;
                 "ESCORTPILOT")
                     echo "Setting up server for escort pilot mode"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "Raven Shield ESCORT"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "Raven Shield ESCORT"
                     gametype="R6Game.R6EscortPilotGame"
                     ;;
             esac
 
             # Use the same settings as adversarial
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "MaxPlayers" "16"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "NbTerro" "0"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundTime" "240"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BetweenRoundTime" "45"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BombTime" "45"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFirstPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamThirdPerson" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFreeThirdP" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamGhost" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFadeToBlack" "False"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamTeamOnly" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "FriendlyFire" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "Autobalance" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "TeamKillerPenalty" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AllowRadar" "True"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundsPerMatch" "10"
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ForceFPersonWeapon" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "MaxPlayers" "16"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "NbTerro" "0"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundTime" "240"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BetweenRoundTime" "45"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BombTime" "45"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFirstPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamThirdPerson" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFreeThirdP" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamGhost" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFadeToBlack" "False"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamTeamOnly" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "FriendlyFire" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "Autobalance" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "TeamKillerPenalty" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AllowRadar" "True"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundsPerMatch" "10"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ForceFPersonWeapon" "True"
 
             declare -A maps=([0]="Airport" [1]="Alpines" [2]="Bank" [3]="Garage" [4]="Import_Export" 
                            [5]="Island_Dawn" [6]="MeatPacking" [7]="Mountain_High" [8]="Oil_Refinery"
@@ -387,8 +417,8 @@ if [ ! -z "$GAME_PRESET" ]; then
 
             for i in {0..31}; do
                 if [ ! -z "${maps[$i]}" ]; then
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
-                    crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "GameType[$i]" "$gametype"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "Maps[$i]" "${maps[$i]}"
+                    crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "GameType[$i]" "$gametype"
                 fi
             done
             ;;
@@ -401,39 +431,39 @@ if [ ! -z "$GAME_PRESET" ]; then
 fi
 
 # Set common server.ini values from environment variables with proper naming
-[ ! -z "$NAME" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ServerName" "$NAME"
-[ ! -z "$MOTD" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "MOTD" "$MOTD"
-[ ! -z "$MAX_PLAYERS" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "MaxPlayers" "$MAX_PLAYERS"
-[ ! -z "$ROUND_TIME" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundTime" "$ROUND_TIME"
-[ ! -z "$BETWEEN_ROUND_TIME" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BetweenRoundTime" "$BETWEEN_ROUND_TIME"
-[ ! -z "$ROUNDS_PER_MATCH" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RoundsPerMatch" "$ROUNDS_PER_MATCH"
-[ ! -z "$ROTATE_MAP" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "RotateMap" "$ROTATE_MAP"
-[ ! -z "$ADMIN_PASSWORD" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AdminPassword" "$ADMIN_PASSWORD"
-[ ! -z "$GAME_PASSWORD" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "GamePassword" "$GAME_PASSWORD"
-[ ! -z "$FRIENDLY_FIRE" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "FriendlyFire" "$FRIENDLY_FIRE"
-[ ! -z "$FORCE_FIRST_PERSON" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ForceFPersonWeapon" "$FORCE_FIRST_PERSON"
-[ ! -z "$CAM_THIRD_PERSON" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamThirdPerson" "$CAM_THIRD_PERSON"
-[ ! -z "$CAM_TEAM_ONLY" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamTeamOnly" "$CAM_TEAM_ONLY"
-[ ! -z "$NUM_TERRORISTS" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "NbTerro" "$NUM_TERRORISTS"
-[ ! -z "$DIFFICULTY_LEVEL" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "DiffLevel" "$DIFFICULTY_LEVEL"
-[ ! -z "$AI_BACKUP" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AIBkp" "$AI_BACKUP"
-[ ! -z "$BOMB_TIME" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "BombTime" "$BOMB_TIME"
-[ ! -z "$CAM_FIRST_PERSON" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFirstPerson" "$CAM_FIRST_PERSON"
-[ ! -z "$CAM_FREE_THIRD_P" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFreeThirdP" "$CAM_FREE_THIRD_P"
-[ ! -z "$CAM_GHOST" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamGhost" "$CAM_GHOST"
-[ ! -z "$CAM_FADE_TO_BLACK" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "CamFadeToBlack" "$CAM_FADE_TO_BLACK"
-[ ! -z "$ALLOW_ARM_PATCH" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AllowArmPatch" "$ALLOW_ARM_PATCH"
-[ ! -z "$LOUD_FOOT" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "LoudFoot" "$LOUD_FOOT"
-[ ! -z "$SHOW_NAMES" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ShowNames" "$SHOW_NAMES"
-[ ! -z "$INTERNET_SERVER" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "InternetServer" "$INTERNET_SERVER"
-[ ! -z "$AUTOBALANCE" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "Autobalance" "$AUTOBALANCE"
-[ ! -z "$TEAM_KILLER_PENALTY" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "TeamKillerPenalty" "$TEAM_KILLER_PENALTY"
-[ ! -z "$ALLOW_RADAR" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "AllowRadar" "$ALLOW_RADAR"
-[ ! -z "$USE_ADMIN_PASSWORD" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "UseAdminPassword" "$USE_ADMIN_PASSWORD"
-[ ! -z "$DEDICATED_SERVER" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "DedicatedServer" "$DEDICATED_SERVER"
-[ ! -z "$SPAM_THRESHOLD" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "SpamThreshold" "$SPAM_THRESHOLD"
-[ ! -z "$CHAT_LOCK_DURATION" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "ChatLockDuration" "$CHAT_LOCK_DURATION"
-[ ! -z "$VOTE_BROADCAST_MAX_FREQUENCY" ] && crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6ServerInfo" "VoteBroadcastMaxFrequency" "$VOTE_BROADCAST_MAX_FREQUENCY"
+[ ! -z "$NAME" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ServerName" "$NAME"
+[ ! -z "$MOTD" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "MOTD" "$MOTD"
+[ ! -z "$MAX_PLAYERS" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "MaxPlayers" "$MAX_PLAYERS"
+[ ! -z "$ROUND_TIME" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundTime" "$ROUND_TIME"
+[ ! -z "$BETWEEN_ROUND_TIME" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BetweenRoundTime" "$BETWEEN_ROUND_TIME"
+[ ! -z "$ROUNDS_PER_MATCH" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RoundsPerMatch" "$ROUNDS_PER_MATCH"
+[ ! -z "$ROTATE_MAP" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "RotateMap" "$ROTATE_MAP"
+[ ! -z "$ADMIN_PASSWORD" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AdminPassword" "$ADMIN_PASSWORD"
+[ ! -z "$GAME_PASSWORD" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "GamePassword" "$GAME_PASSWORD"
+[ ! -z "$FRIENDLY_FIRE" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "FriendlyFire" "$FRIENDLY_FIRE"
+[ ! -z "$FORCE_FIRST_PERSON" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ForceFPersonWeapon" "$FORCE_FIRST_PERSON"
+[ ! -z "$CAM_THIRD_PERSON" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamThirdPerson" "$CAM_THIRD_PERSON"
+[ ! -z "$CAM_TEAM_ONLY" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamTeamOnly" "$CAM_TEAM_ONLY"
+[ ! -z "$NUM_TERRORISTS" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "NbTerro" "$NUM_TERRORISTS"
+[ ! -z "$DIFFICULTY_LEVEL" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "DiffLevel" "$DIFFICULTY_LEVEL"
+[ ! -z "$AI_BACKUP" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AIBkp" "$AI_BACKUP"
+[ ! -z "$BOMB_TIME" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "BombTime" "$BOMB_TIME"
+[ ! -z "$CAM_FIRST_PERSON" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFirstPerson" "$CAM_FIRST_PERSON"
+[ ! -z "$CAM_FREE_THIRD_P" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFreeThirdP" "$CAM_FREE_THIRD_P"
+[ ! -z "$CAM_GHOST" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamGhost" "$CAM_GHOST"
+[ ! -z "$CAM_FADE_TO_BLACK" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "CamFadeToBlack" "$CAM_FADE_TO_BLACK"
+[ ! -z "$ALLOW_ARM_PATCH" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AllowArmPatch" "$ALLOW_ARM_PATCH"
+[ ! -z "$LOUD_FOOT" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "LoudFoot" "$LOUD_FOOT"
+[ ! -z "$SHOW_NAMES" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ShowNames" "$SHOW_NAMES"
+[ ! -z "$INTERNET_SERVER" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "InternetServer" "$INTERNET_SERVER"
+[ ! -z "$AUTOBALANCE" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "Autobalance" "$AUTOBALANCE"
+[ ! -z "$TEAM_KILLER_PENALTY" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "TeamKillerPenalty" "$TEAM_KILLER_PENALTY"
+[ ! -z "$ALLOW_RADAR" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "AllowRadar" "$ALLOW_RADAR"
+[ ! -z "$USE_ADMIN_PASSWORD" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "UseAdminPassword" "$USE_ADMIN_PASSWORD"
+[ ! -z "$DEDICATED_SERVER" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "DedicatedServer" "$DEDICATED_SERVER"
+[ ! -z "$SPAM_THRESHOLD" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "SpamThreshold" "$SPAM_THRESHOLD"
+[ ! -z "$CHAT_LOCK_DURATION" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "ChatLockDuration" "$CHAT_LOCK_DURATION"
+[ ! -z "$VOTE_BROADCAST_MAX_FREQUENCY" ] && crudini --set "$SERVER_INI_FILE" "Engine.R6ServerInfo" "VoteBroadcastMaxFrequency" "$VOTE_BROADCAST_MAX_FREQUENCY"
 
 # Process MAP_0 through MAP_31 environment variables
 for i in {0..31}; do
@@ -441,25 +471,31 @@ for i in {0..31}; do
     gametype_var="GAMETYPE_${i}"
     
     if [ ! -z "${!map_var}" ]; then
-        crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "Maps[$i]" "${!map_var}"
+        crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "Maps[$i]" "${!map_var}"
         
         # Set game type if specified, validate it first
         if [ ! -z "${!gametype_var}" ]; then
             if validate_gametype "${!gametype_var}"; then
-                crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "GameType[$i]" "${!gametype_var}"
+                crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "GameType[$i]" "${!gametype_var}"
             else
                 echo "Error: Invalid game type '${!gametype_var}' for map '${!map_var}'."
                 exit 1
             fi
         else
             # Default to TDM if no game type specified
-            crudini --set "$GAMEFILES_DIR/system/$SERVER_CFG" "Engine.R6MapList" "GameType[$i]" "R6Game.R6TeamDeathMatchGame"
+            crudini --set "$SERVER_INI_FILE" "Engine.R6MapList" "GameType[$i]" "R6Game.R6TeamDeathMatchGame"
         fi
     fi
 done
 
+# Select the mod the server runs ([Core.System] CurrentMod), e.g. MOD=AthenaSword
+if [ -n "$MOD" ]; then
+    echo "Selecting mod: $MOD"
+    crudini --set "$GAMEFILES_DIR/system/$INI_CFG" "Core.System" "CurrentMod" "$MOD"
+fi
+
 # Update INI files using the dedicated script
-/update_ini.sh "SERVER_SETTING_" "$GAMEFILES_DIR/system/$SERVER_CFG"
+/update_ini.sh "SERVER_SETTING_" "$SERVER_INI_FILE"
 /update_ini.sh "RAVENSHIELD_SETTING_" "$GAMEFILES_DIR/system/$INI_CFG"
 /update_ini.sh "OPENRVS_SETTING_" "$GAMEFILES_DIR/system/openrvs.ini"
 
@@ -516,7 +552,7 @@ wineboot --init
 Xvfb :0 -screen 0 1024x768x16 &
 sleep 10
 
-wine UCC.exe server -ini="$INI_CFG" -serverini="$SERVER_CFG" -log 2>&1 | while read -r line; do
+wine UCC.exe server ${MOD:+-mod=$MOD} -ini="$INI_CFG" -serverini="$SERVER_CFG" -log 2>&1 | while read -r line; do
     echo "$line"
 
 

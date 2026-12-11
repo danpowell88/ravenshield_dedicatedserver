@@ -26,6 +26,23 @@ This Docker container sets up an environment to host the RavenShield Dedicated S
 | `FORCE_INITIALISE_GAMEFILES` | Delete `/rvs/gamefiles` and re-extract | `false` |
 | `FORCE_INITIALISE_SETUP` | Delete `/rvs/setup` (downloads) and download again | `false` |
 | `INI_CFG` / `SERVER_CFG` | Names of the engine and server ini files in `system/` | `RavenShield.ini` / `Server.ini` |
+| `MOD` | Run an expansion/mod, e.g. `AthenaSword` or `IronWrath` (see below) | ` ` (Raven Shield) |
+
+## Running Athena Sword / Iron Wrath (or another mod)
+The dedicated server files do not include expansion content; copy it from your own game install.
+
+1. Put the mod's `.mod` file in `/rvs/gamefiles/mods/` (e.g. `mods/AthenaSword.mod`) and its content folder next to it (`mods/AthenaSword/`). The content folder can be a shared read-only bind mount.
+2. Set `MOD=AthenaSword`. The server then starts with `UCC.exe server -mod=AthenaSword`, sets `[Core.System] CurrentMod`, and patches OpenRVS into `mods/AthenaSword.mod`.
+3. With a mod active the game reads the **mod's own server ini** (from `m_szIniFilesDir`/`m_szServerIni` in the `.mod`, e.g. `mods/AthenaSword/System/ServerAthenaSword.ini`), so presets, `MAP_n`/`GAMETYPE_n` and `SERVER_SETTING_*` are written there. If the content folder is read-only, bind-mount a writable copy of that one file over it.
+4. Expansion game types are accepted in `GAMETYPE_n`, e.g. `ASGame.R6CaptureTheEnemyAdvGame`, `ASGame.R6KamikazeGame`.
+
+```sh
+docker run -e MOD=AthenaSword -e GAME_PRESET=ADVERSARIAL -e PORT=7784 \
+  -v rvs-as:/rvs -v /games/RS3/Mods/AthenaSword:/rvs/gamefiles/mods/AthenaSword:ro \
+  -v ./ServerAthenaSword.ini:/rvs/gamefiles/mods/AthenaSword/System/ServerAthenaSword.ini \
+  -p 7784:7784/udp -p 8784:8784/udp ghcr.io/danpowell88/ravenshield_dedicatedserver
+```
+(copy `AthenaSword.mod` into the `rvs-as` volume's `gamefiles/mods/` first)
 
 # Environment Variables
 

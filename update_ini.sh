@@ -17,10 +17,12 @@ if [ ! -f "$INI_FILE" ]; then
 fi
 
 # Process environment variables with the given prefix
-for var in $(env | grep "^${ENV_PREFIX}.*="); do
+# Read line by line so values containing spaces (server names, MOTD) are kept intact
+while IFS= read -r var; do
+    [ -z "$var" ] && continue
     # Parse the environment variable
-    env_name=$(echo "$var" | cut -d= -f1)
-    env_value=$(echo "$var" | cut -d= -f2-)
+    env_name=${var%%=*}
+    env_value=${var#*=}
     
     # Remove prefix and split remaining parts
     config_path=${env_name#${ENV_PREFIX}}
@@ -33,5 +35,6 @@ for var in $(env | grep "^${ENV_PREFIX}.*="); do
     key=$(echo "$config_path" | rev | cut -d_ -f1 | rev)
     
     echo "Updating [$section] $key=$env_value in $INI_FILE"
-    crudini --set "$INI_FILE" "$section" "$key" "$env_value"
-done
+    # --inplace: works when INI_FILE is a bind mount inside a read-only folder
+    crudini --set --inplace "$INI_FILE" "$section" "$key" "$env_value"
+done < <(env | grep "^${ENV_PREFIX}.*=")
