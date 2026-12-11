@@ -38,14 +38,35 @@ else
         curl -L -o "$SETUP_DIR/game/dedicated_server_files.zip" "$ZIP_URL"
     fi
 
-    if [ "$(ls -A "$SETUP_DIR/openrvs" 2>/dev/null)" ]; then
-        echo "Setup openrvs files directory is not empty, skipping downloading openrvs files."    
-    elif [[ "${INSTALL_OPENRVS,,}" == "true" ]]; then        
-        echo "Downloading OpenRVS..."
-        mkdir -p $SETUP_DIR/openrvs 
-        curl -L -o $SETUP_DIR/openrvs/openrvs.zip "https://github.com/danpowell88/OpenRVS/releases/download/v1.6/OpenRVS-v1.6.zip" 
-    else
+    # OpenRVS: download the requested version (OPENRVS_VERSION) unless the cached zip already matches.
+    # The server only registers with the OpenRVS list when OpenRVS reports "up to date", so an old cached
+    # zip (e.g. v1.6 from earlier images) is replaced automatically. Set OPENRVS_KEEP_LOCAL_ZIP=true to use
+    # your own $SETUP_DIR/openrvs/openrvs.zip as-is.
+    OPENRVS_VERSION="${OPENRVS_VERSION:-v1.9}"
+    OPENRVS_URL="${OPENRVS_URL:-https://github.com/OpenRVS-devs/OpenRVS/releases/download/${OPENRVS_VERSION}/OpenRVS-${OPENRVS_VERSION}.zip}"
+    OPENRVS_VERSION_FILE="$SETUP_DIR/openrvs/version.txt"
+    if [[ "${INSTALL_OPENRVS,,}" != "true" ]]; then
         echo "Skipping OpenRVS download as INSTALL_OPENRVS is not set to true."
+    elif [[ "${OPENRVS_KEEP_LOCAL_ZIP,,}" == "true" && -f "$SETUP_DIR/openrvs/openrvs.zip" ]]; then
+        echo "OPENRVS_KEEP_LOCAL_ZIP is true, using existing $SETUP_DIR/openrvs/openrvs.zip."
+    elif [ -f "$SETUP_DIR/openrvs/openrvs.zip" ] && [ "$(cat "$OPENRVS_VERSION_FILE" 2>/dev/null)" == "$OPENRVS_VERSION" ]; then
+        echo "OpenRVS $OPENRVS_VERSION already downloaded."
+    else
+        echo "Downloading OpenRVS $OPENRVS_VERSION from $OPENRVS_URL ..."
+        mkdir -p "$SETUP_DIR/openrvs"
+        if curl -fL -o "$SETUP_DIR/openrvs/openrvs.zip.part" "$OPENRVS_URL"; then
+            [ -f "$SETUP_DIR/openrvs/openrvs.zip" ] && mv -f "$SETUP_DIR/openrvs/openrvs.zip" "$SETUP_DIR/openrvs/openrvs.zip.previous"
+            mv -f "$SETUP_DIR/openrvs/openrvs.zip.part" "$SETUP_DIR/openrvs/openrvs.zip"
+            echo "$OPENRVS_VERSION" > "$OPENRVS_VERSION_FILE"
+        else
+            rm -f "$SETUP_DIR/openrvs/openrvs.zip.part"
+            if [ -f "$SETUP_DIR/openrvs/openrvs.zip" ]; then
+                echo "WARNING: OpenRVS download failed, keeping the existing openrvs.zip."
+            else
+                echo "ERROR: OpenRVS download failed and no openrvs.zip is available."
+                exit 1
+            fi
+        fi
     fi
 
     echo "Check to Extracting server files..."
@@ -129,7 +150,7 @@ fi
 if [[ "${BYO_GAMEFILES,,}" != "true" || "${INSTALL_OPENRVS,,}" == "true" ]]; then
     echo "Patching OpenRVS"
     mkdir -p $SETUP_DIR/extracted_files/openrvs
-    unzip $SETUP_DIR/openrvs/openrvs.zip -d "$SETUP_DIR/extracted_files/openrvs"
+    unzip -o "$SETUP_DIR/openrvs/openrvs.zip" -d "$SETUP_DIR/extracted_files/openrvs"
 
     # If OPENRVS_DEBUG is true, use debug files and rename them
     if [[ "${OPENRVS_DEBUG,,}" == "true" ]]; then
@@ -137,14 +158,34 @@ if [[ "${BYO_GAMEFILES,,}" != "true" || "${INSTALL_OPENRVS,,}" == "true" ]]; the
         if [ -f "$SETUP_DIR/extracted_files/openrvs/OpenRVS-Debug.u" ]; then
             mv -f "$SETUP_DIR/extracted_files/openrvs/OpenRVS-Debug.u" "$SETUP_DIR/extracted_files/openrvs/OpenRVS.u"
         fi
-        if [ -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix-Debug.utx" ]; then
-            mv -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix-Debug.utx" "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.utx"
+        for ext in utx u; do
+            if [ -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix-Debug.$ext" ]; then
+                mv -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix-Debug.$ext" "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.$ext"
+            fi
+        done
+    fi
+
+    for f in openrvs.ini OpenRVS.u R6ClassDefines.ini Servers.list; do
+        if [ -f "$SETUP_DIR/extracted_files/openrvs/$f" ]; then
+            cp -f "$SETUP_DIR/extracted_files/openrvs/$f" "$GAMEFILES_DIR/system/"
+        else
+            echo "WARNING: OpenRVS package has no $f"
         fi
-    fi    
-    
-    cp -f $SETUP_DIR/extracted_files/openrvs/openrvs.ini $SETUP_DIR/extracted_files/openrvs/OpenRVS.u $SETUP_DIR/extracted_files/openrvs/R6ClassDefines.ini $SETUP_DIR/extracted_files/openrvs/Servers.list $GAMEFILES_DIR/system/ 
-    cp -f $SETUP_DIR/extracted_files/openrvs/OpenRenderFix.utx $GAMEFILES_DIR/textures/OpenRenderFix.utx    
-    
+    done
+
+    # OpenRenderFix shipped as a texture package (OpenRenderFix.utx) up to v1.6 and as a code package
+    # (OpenRenderFix.u, belongs in system/) from v1.7. Install whichever the zip contains and remove the
+    # other, so the engine does not find two packages with the same name.
+    if [ -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.u" ]; then
+        cp -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.u" "$GAMEFILES_DIR/system/OpenRenderFix.u"
+        rm -f "$GAMEFILES_DIR/textures/OpenRenderFix.utx"
+    elif [ -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.utx" ]; then
+        cp -f "$SETUP_DIR/extracted_files/openrvs/OpenRenderFix.utx" "$GAMEFILES_DIR/textures/OpenRenderFix.utx"
+        rm -f "$GAMEFILES_DIR/system/OpenRenderFix.u"
+    else
+        echo "WARNING: OpenRVS package has no OpenRenderFix package"
+    fi
+
     echo "Patching OpenRVS configuration"
     # Add OpenRVS configuration to Ravenshield.mod
     MOD_FILE="$GAMEFILES_DIR/mods/RavenShield.mod"

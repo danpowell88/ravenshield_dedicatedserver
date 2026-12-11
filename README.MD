@@ -3,8 +3,29 @@
 This Docker container sets up an environment to host the RavenShield Dedicated Server using Ubuntu, Wine, and Xvfb.
 
 ## Overview
-- The container expects `/rvs` to contain the root of your game files (ie. `/system` `/mods` etc)
-- Map the correct UDP ports that are specified in your game init files to be able to connect to the game server (usually `7777`, `8777`,`9777`)
+- Mount a volume at `/rvs`. On first start the container downloads the dedicated server files and patches from the Internet Archive into `/rvs/setup/game`, extracts them to `/rvs/gamefiles`, and installs OpenRVS. Set `BYO_GAMEFILES=true` to supply your own files in `/rvs/gamefiles` instead (the root of the game: `system`, `mods`, `maps` ...).
+- Forward the game port and the server beacon port (`PORT` and `PORT+1000`, UDP; default `7777` and `8777`). `PORT+2000` is only used for LAN discovery.
+- OpenRVS replaces the defunct Ubisoft server list. The server only registers with the OpenRVS list when OpenRVS reports it is up to date, so keep `OPENRVS_VERSION` current.
+
+## Setup and OpenRVS
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `INSTALL_OPENRVS` | Download and install OpenRVS | `true` |
+| `OPENRVS_VERSION` | OpenRVS release to install (from github.com/OpenRVS-devs/OpenRVS). A cached zip of a different version is replaced automatically. | `v1.9` |
+| `OPENRVS_URL` | Override the OpenRVS zip download URL | release URL for `OPENRVS_VERSION` |
+| `OPENRVS_KEEP_LOCAL_ZIP` | Use your own `/rvs/setup/openrvs/openrvs.zip` without checking the version | `false` |
+| `OPENRVS_DEBUG` | Use the `-Debug` builds from the OpenRVS zip if present | `false` |
+| `OPENRVS_MANUAL_REGISTRATION` | Register `PUBLIC_IP:PORT` with openrvs.org once OpenRVS reports "up to date", then re-check every `OPENRVS_REGISTRATION_INTERVAL` | `false` |
+| `OPENRVS_REGISTRATION_INTERVAL` | Seconds between registration checks (re-registers only when the public IP changes) | `3600` |
+| `OPENRVS_UPTODATE_PATTERN` | Log line (wildcards allowed) that triggers registration | `*OpenRVS is up to date*` |
+| `OPENRVS_SERVER_INFO_INTERVAL` | Seconds between printing server info from the OpenRVS beacon | `300` |
+| `PUBLIC_IP` | Public IP to register; looked up via api.ipify.org when empty | ` ` |
+| `PATCH_R6GAMESERVICE` | Apply the built-in hex patch to `system/R6GameService.dll` on start (idempotent) | `true` |
+| `BYO_GAMEFILES` | Skip downloading server files; use what is in `/rvs/gamefiles` | `false` |
+| `FORCE_INITIALISE` | Delete everything in `/rvs` and start fresh | `false` |
+| `FORCE_INITIALISE_GAMEFILES` | Delete `/rvs/gamefiles` and re-extract | `false` |
+| `FORCE_INITIALISE_SETUP` | Delete `/rvs/setup` (downloads) and download again | `false` |
+| `INI_CFG` / `SERVER_CFG` | Names of the engine and server ini files in `system/` | `RavenShield.ini` / `Server.ini` |
 
 # Environment Variables
 
@@ -31,7 +52,7 @@ The following environment variables can be used to configure the server these wi
 | `ROTATE_MAP` | Enable/disable map rotation | Engine.R6ServerInfo | RotateMap | `True` |
 | `GAME_PASSWORD` | Password to join the server | Engine.R6ServerInfo | GamePassword | ` ` |
 | `ADMIN_PASSWORD` | Admin password | Engine.R6ServerInfo | AdminPassword | ` ` |
-| `USE_ADMIN_PASSWORD` | Enable admin password (set to True if USE_PASSOWRD IS SET)| Engine.R6ServerInfo | UseAdminPassword | `False` |
+| `USE_ADMIN_PASSWORD` | Enable admin password (set to True if ADMIN_PASSWORD is set) | Engine.R6ServerInfo | UseAdminPassword | `False` |
 | `FRIENDLY_FIRE` | Enable/disable friendly fire | Engine.R6ServerInfo | FriendlyFire | `True` |
 | `FORCE_FIRST_PERSON` | Force first person view | Engine.R6ServerInfo | ForceFPersonWeapon | `True` |
 | `CAM_FIRST_PERSON` | Allow first person camera | Engine.R6ServerInfo | CamFirstPerson | `True` |
@@ -88,12 +109,13 @@ GAMETYPE_1=R6Game.R6TerroristHuntCoopGame
 
 ## Advanced Configuration
 Additional configuration options can be set using, this overrides all other values set by other environment variable means:
-- `SERVER_*` prefix for Server.ini values
-- `RAVENSHIELD_*` prefix for RavenShield.ini values
+- `SERVER_SETTING_*` prefix for Server.ini values
+- `RAVENSHIELD_SETTING_*` prefix for RavenShield.ini values
+- `OPENRVS_SETTING_*` prefix for openrvs.ini values
 
 The format is `PREFIX_SECTION__KEY=VALUE` (note double underscore for section separation)
 
-ie. `SERVER_Engine__R6ServerInfo_ServerName=MyServer`
+ie. `SERVER_SETTING_Engine__R6ServerInfo_ServerName=MyServer` or `SERVER_SETTING_Engine__R6ServerInfo_ServerBehindNAT=True`
 
 # Usage
 Example command to run the server
@@ -117,6 +139,12 @@ Run an adversarial server
 docker run -e GAME_PRESET=ADVERSARIAL -p:7777:7777/udp -p:8777:8777/udp -p:9777:9777/udp ghcr.io/danpowell88/ravenshield_dedicatedserver
 ```
 
+Run an internet server that registers itself with the OpenRVS server list
+```sh
+docker run -v rvs:/rvs -e GAME_PRESET=COOP -e INTERNET_SERVER=true -e OPENRVS_MANUAL_REGISTRATION=true \
+  -e SERVER_SETTING_Engine__R6ServerInfo_ServerBehindNAT=True \
+  -p:7777:7777/udp -p:8777:8777/udp ghcr.io/danpowell88/ravenshield_dedicatedserver
+```
+
 # Future Enhancements
-Create a debug build of OpenRVS so its easier to tell what is going on when the server isnt being registered
-Download the game files from internet archive at runtime
+Add a health check based on the OpenRVS beacon
